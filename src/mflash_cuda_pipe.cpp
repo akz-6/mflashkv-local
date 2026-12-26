@@ -47,7 +47,6 @@ using pfn_cuMemcpyHtoDAsync_v2 = CUresult(WINAPI*)(CUdeviceptr, const void*, siz
 using pfn_cuEventCreate        = CUresult(WINAPI*)(CUevent*, unsigned int);
 using pfn_cuEventDestroy_v2    = CUresult(WINAPI*)(CUevent);
 using pfn_cuEventRecord        = CUresult(WINAPI*)(CUevent, CUstream);
-using pfn_cuEventSynchronize   = CUresult(WINAPI*)(CUevent);
 
 struct MFlashCudaPipe::Impl {
     HMODULE   dll = nullptr;
@@ -74,7 +73,6 @@ struct MFlashCudaPipe::Impl {
     pfn_cuEventCreate        cuEventCreate       = nullptr;
     pfn_cuEventDestroy_v2    cuEventDestroy      = nullptr;
     pfn_cuEventRecord        cuEventRecord       = nullptr;
-    pfn_cuEventSynchronize   cuEventSynchronize  = nullptr;
 };
 
 template <typename T>
@@ -136,7 +134,6 @@ bool MFlashCudaPipe::init(std::string& err_out) {
     if (!load_sym(impl_->dll, "cuEventCreate", impl_->cuEventCreate, err_out)) return false;
     if (!load_sym(impl_->dll, "cuEventDestroy_v2", impl_->cuEventDestroy, err_out)) return false;
     if (!load_sym(impl_->dll, "cuEventRecord", impl_->cuEventRecord, err_out)) return false;
-    if (!load_sym(impl_->dll, "cuEventSynchronize", impl_->cuEventSynchronize, err_out)) return false;
 
     if (impl_->cuInit(0) != CUDA_SUCCESS) { err_out = "cuInit falhou"; return false; }
     if (impl_->cuDeviceGet(&impl_->dev, 0) != CUDA_SUCCESS) { err_out = "cuDeviceGet(0) falhou"; return false; }
@@ -212,6 +209,12 @@ bool MFlashCudaPipe::run_3stage_benchmark(const std::string& ssd_file_path,
     impl_->cuStreamCreate(&s_copy, CU_STREAM_NON_BLOCKING);
     impl_->cuStreamCreate(&s_comp, CU_STREAM_NON_BLOCKING);
 
+    auto enqueue_h2d = [&](uint32_t slot, const void* src, size_t bytes) {
+        impl_->cuMemcpyHtoDAsync(d_triple[slot], src, bytes, s_copy);
+        impl_->cuEventRecord(ev_ready[slot], s_copy);
+        impl_->cuStreamWaitEvent(s_comp, ev_ready[slot], 0);
+    };
+
     constexpr int kH2dIters = 20;
     impl_->cuMemcpyHtoDAsync(d_triple[0], pinned_64m, kStageBytes, s_copy);
     impl_->cuStreamSynchronize(s_copy);
@@ -256,14 +259,12 @@ bool MFlashCudaPipe::run_3stage_benchmark(const std::string& ssd_file_path,
                 return false;
             }
 
-            int slot = r % 3;
+            uint32_t slot = static_cast<uint32_t>(r % 3);
             const size_t xfer = static_cast<size_t>(kBurst) * kPageSize;
             if (!zero_copy) {
                 std::memcpy(pinned_64m, io.buffer_ptr(0), xfer);
             }
-            impl_->cuMemcpyHtoDAsync(d_triple[slot], pinned_64m, xfer, s_copy);
-            impl_->cuEventRecord(ev_ready[slot], s_copy);
-            impl_->cuStreamWaitEvent(s_comp, ev_ready[slot], 0);
+            enqueue_h2d(slot, pinned_64m, xfer);
         }
         impl_->cuStreamSynchronize(s_comp);
         auto tb1 = std::chrono::steady_clock::now();
@@ -300,9 +301,7 @@ bool MFlashCudaPipe::run_3stage_benchmark(const std::string& ssd_file_path,
             if (!zero_copy) {
                 std::memcpy(const_cast<void*>(host_src), io.buffer_ptr(slot), kExpertBytes);
             }
-            impl_->cuMemcpyHtoDAsync(d_triple[slot], host_src, kExpertBytes, s_copy);
-            impl_->cuEventRecord(ev_ready[slot], s_copy);
-            impl_->cuStreamWaitEvent(s_comp, ev_ready[slot], 0);
+            enqueue_h2d(slot, host_src, kExpertBytes);
         }
         impl_->cuStreamSynchronize(s_comp);
         auto ts1 = std::chrono::steady_clock::now();
@@ -320,9 +319,7 @@ bool MFlashCudaPipe::run_3stage_benchmark(const std::string& ssd_file_path,
             if (!zero_copy) {
                 std::memcpy(const_cast<void*>(host_src), io.buffer_ptr(slot), kExpertBytes);
             }
-            impl_->cuMemcpyHtoDAsync(d_triple[slot], host_src, kExpertBytes, s_copy);
-            impl_->cuEventRecord(ev_ready[slot], s_copy);
-            impl_->cuStreamWaitEvent(s_comp, ev_ready[slot], 0);
+            enqueue_h2d(slot, host_src, kExpertBytes);
             impl_->cuStreamSynchronize(s_comp);
             spin_wait_us(kLayerUs);
         }
@@ -404,9 +401,7 @@ bool MFlashCudaPipe::run_3stage_benchmark(const std::string& ssd_file_path,
                 return false;
             }
             const void* host_src = static_cast<uint8_t*>(pinned_64m) + static_cast<size_t>(cur_slot) * kExpertBytes;
-            impl_->cuMemcpyHtoDAsync(d_triple[cur_slot], host_src, kExpertBytes, s_copy);
-            impl_->cuEventRecord(ev_ready[cur_slot], s_copy);
-            impl_->cuStreamWaitEvent(s_comp, ev_ready[cur_slot], 0);
+            enqueue_h2d(cur_slot, host_src, kExpertBytes);
 
             if (p + 1 < n_packs) {
                 dispatch_io(p + 1, static_cast<uint32_t>((p + 1) % kSlots));

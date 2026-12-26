@@ -22,9 +22,7 @@ Makefile
 !CMakeLists.txt
 
 *.sln
-*.vcxproj
-*.vcxproj.filters
-*.vcxproj.user
+*.vcxproj*
 *.vcproj
 *.suo
 *.user
@@ -50,11 +48,10 @@ Makefile
 .env.*
 *.env
 .envrc
-.secrets
 *.secret
 *.secrets
-secrets.*
 secret.*
+secrets.*
 *.key
 *.pem
 *.p12
@@ -68,8 +65,6 @@ id_rsa
 id_rsa.*
 id_ed25519
 id_ed25519.*
-credentials.json
-credentials.*
 *credentials*
 *api_key*
 *apikey*
@@ -89,8 +84,7 @@ token.json
 *.pt
 *.pth
 *.onnx
-*.sqlite
-*.sqlite3
+*.sqlite*
 *.db
 *.log
 *.tmp

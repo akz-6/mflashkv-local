@@ -1,6 +1,8 @@
 #include "mflash_gguf.hpp"
+#include "mflash_io.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <fstream>
 
 namespace mflash {
@@ -51,6 +53,16 @@ bool skip_gguf_value(std::ifstream& f, uint32_t vtype) {
     }
 }
 
+bool is_engram_tensor(const std::string& name) {
+    return name.find("per_layer_token_embd") != std::string::npos ||
+           name.find("engram") != std::string::npos;
+}
+
+bool is_moe_expert_tensor(const std::string& name) {
+    return name.find("_exps.") != std::string::npos ||
+           name.find(".experts.") != std::string::npos;
+}
+
 }
 
 bool parse_gguf_header(const std::string& path, GgufSummary& out, std::string& err_out) {
@@ -88,11 +100,9 @@ bool parse_gguf_header(const std::string& path, GgufSummary& out, std::string& e
             uint32_t al = 32;
             if (!read_pod(f, al)) return false;
             out.alignment = al;
-        } else {
-            if (!skip_gguf_value(f, vtype)) {
-                err_out = "Falha ao pular valor de metadado: " + key;
-                return false;
-            }
+        } else if (!skip_gguf_value(f, vtype)) {
+            err_out = "Falha ao pular valor de metadado: " + key;
+            return false;
         }
     }
 
@@ -135,6 +145,80 @@ bool parse_gguf_header(const std::string& path, GgufSummary& out, std::string& e
         cur.est_bytes = (next_abs > cur.abs_offset) ? (next_abs - cur.abs_offset) : 0;
     }
 
+    return true;
+}
+
+GgufBreakdown classify_gguf_tensors(const GgufSummary& summary) {
+    GgufBreakdown b;
+    b.total_tensors = static_cast<uint32_t>(summary.tensors.size());
+    for (const auto& t : summary.tensors) {
+        if (is_engram_tensor(t.name)) {
+            ++b.engram_tensors;
+            b.engram_total_bytes += t.est_bytes;
+        } else if (is_moe_expert_tensor(t.name)) {
+            ++b.moe_expert_tensors;
+            b.moe_total_bytes += t.est_bytes;
+        } else {
+            ++b.trunk_tensors;
+            b.trunk_total_bytes += t.est_bytes;
+        }
+    }
+    return b;
+}
+
+bool benchmark_gguf_moe_streaming(const std::string& gguf_path,
+                                  GgufStreamStats& out_stats,
+                                  std::string& err_out) {
+    out_stats = GgufStreamStats{};
+    GgufSummary gguf;
+    if (!parse_gguf_header(gguf_path, gguf, err_out)) {
+        return false;
+    }
+
+    out_stats.breakdown = classify_gguf_tensors(gguf);
+
+    std::vector<const GgufTensorInfo*> moe_tensors;
+    for (const auto& t : gguf.tensors) {
+        if (is_moe_expert_tensor(t.name)) {
+            moe_tensors.push_back(&t);
+        }
+    }
+    if (moe_tensors.empty()) {
+        err_out = "Nenhum tensor MoE (*_exps ou *.experts.*) encontrado no GGUF";
+        return false;
+    }
+
+    constexpr uint32_t kSliceBytes = 440 * kPageSize;
+    if (gguf.file_size < kSliceBytes) {
+        err_out = "Arquivo GGUF menor que 1 slice de 1.76 MiB";
+        return false;
+    }
+
+    MFlashIO io;
+    if (!io.open_read_only(gguf_path, 4, kSliceBytes, err_out)) {
+        return false;
+    }
+    out_stats.bypass_io_active = io.capabilities().bypass_io_active;
+
+    constexpr uint32_t kReads = 160;
+    std::vector<IoRequest> req(1);
+    auto t0 = std::chrono::steady_clock::now();
+    for (uint32_t i = 0; i < kReads; ++i) {
+        const auto* t = moe_tensors[i % moe_tensors.size()];
+        uint64_t aligned_off = (t->abs_offset / kPageSize) * kPageSize;
+        if (aligned_off + kSliceBytes > gguf.file_size) {
+            aligned_off = ((gguf.file_size - kSliceBytes) / kPageSize) * kPageSize;
+        }
+        req[0] = { aligned_off, kSliceBytes, 0, 0, i + 1 };
+        if (!io.submit_read_batch_sync(req, err_out)) {
+            return false;
+        }
+    }
+    auto t1 = std::chrono::steady_clock::now();
+    double secs = std::chrono::duration<double>(t1 - t0).count();
+
+    out_stats.real_gguf_read_gbs = (static_cast<double>(kReads) * kSliceBytes / (1024.0 * 1024.0 * 1024.0)) / secs;
+    out_stats.avg_slice_ms       = (secs * 1000.0) / kReads;
     return true;
 }
 

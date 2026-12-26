@@ -156,7 +156,6 @@ private:
     std::unordered_map<uint64_t, uint64_t> block_to_lba_;
     std::unordered_map<uint64_t, uint32_t> block_to_crc_;
     std::vector<uint64_t>                  lba_to_block_;
-    std::vector<uint8_t>                   flush_buf_;
     std::vector<uint64_t>                  pending_ids_;
     std::vector<uint32_t>                  pending_crcs_;
 };

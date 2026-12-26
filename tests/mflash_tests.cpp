@@ -299,6 +299,12 @@ static void test_synthetic_gguf_v3_parser() {
         check(sum.tensors[1].name == "per_layer_token_embd.weight", "tensor 1 name matches");
         check(sum.tensors[1].est_bytes == 512ULL * 32ULL * 2ULL, "tensor 1 F16 byte size exact");
     }
+
+    mflash::GgufBreakdown brk = mflash::classify_gguf_tensors(sum);
+    check(brk.total_tensors == 2 && brk.moe_expert_tensors == 1 && brk.engram_tensors == 1 && brk.trunk_tensors == 0,
+          "classify_gguf_tensors counts MoE and Engram accurately");
+    check(brk.moe_total_bytes == 1024ULL * 64ULL * 4ULL && brk.engram_total_bytes == 512ULL * 32ULL * 2ULL,
+          "classify_gguf_tensors byte sums exact");
 }
 
 static void test_cuda_pipe_sanity() {

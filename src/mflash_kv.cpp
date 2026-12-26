@@ -1,35 +1,34 @@
 #include "mflash_kv.hpp"
 
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
 #include <windows.h>
 
 #include <algorithm>
-#include <cmath>
 #include <cstring>
 
 namespace mflash {
 
-uint32_t crc32_bytes(const uint8_t* data, size_t len) {
-    static uint32_t table[256];
-    static bool init_done = false;
-    if (!init_done) {
-        for (uint32_t i = 0; i < 256; ++i) {
-            uint32_t c = i;
-            for (int k = 0; k < 8; ++k) {
-                c = (c & 1U) ? (0xEDB88320U ^ (c >> 1)) : (c >> 1);
-            }
-            table[i] = c;
+namespace {
+
+constexpr std::array<uint32_t, 256> make_crc32_table() {
+    std::array<uint32_t, 256> table{};
+    for (uint32_t i = 0; i < 256; ++i) {
+        uint32_t c = i;
+        for (int k = 0; k < 8; ++k) {
+            c = (c & 1U) ? (0xEDB88320U ^ (c >> 1)) : (c >> 1);
         }
-        init_done = true;
+        table[i] = c;
     }
+    return table;
+}
+
+constexpr std::array<uint32_t, 256> kCrc32Table = make_crc32_table();
+
+}
+
+uint32_t crc32_bytes(const uint8_t* data, size_t len) {
     uint32_t crc = 0xFFFFFFFFU;
     for (size_t i = 0; i < len; ++i) {
-        crc = table[(crc ^ data[i]) & 0xFFU] ^ (crc >> 8);
+        crc = kCrc32Table[(crc ^ data[i]) & 0xFFU] ^ (crc >> 8);
     }
     return crc ^ 0xFFFFFFFFU;
 }
@@ -223,7 +222,6 @@ double GandalfAdmission::projected_lifespan_years(double daily_gb_written) const
 
 MFlashKVStore::MFlashKVStore(uint32_t vram_cache_slots, const GandalfConfig& gandalf_cfg)
     : cache_(vram_cache_slots), admission_(gandalf_cfg) {
-    flush_buf_.reserve(kFlushChunkBytes);
     pending_ids_.reserve(kBlocksPerFlush);
     pending_crcs_.reserve(kBlocksPerFlush);
 }
@@ -253,7 +251,6 @@ bool MFlashKVStore::init(const std::string& pool_path, uint64_t pool_size_bytes,
     block_to_lba_.clear();
     block_to_crc_.clear();
     lba_to_block_.assign(static_cast<size_t>(pool_max_blocks_), 0);
-    flush_buf_.clear();
     pending_ids_.clear();
     pending_crcs_.clear();
 
@@ -293,10 +290,15 @@ bool MFlashKVStore::stage_kv_block(const KvBlockMeta& meta,
                                    std::string& err_out) {
     admitted_out = admission_.should_write_to_ssd(meta);
     if (!admitted_out) return true;
+    if (!aligned_flush_buf_) {
+        err_out = "MFlashKVStore nao inicializado";
+        return false;
+    }
 
+    uint8_t* dst = static_cast<uint8_t*>(aligned_flush_buf_) + pending_ids_.size() * kPageSize;
+    std::memcpy(dst, data, kPageSize);
     pending_ids_.push_back(meta.block_id);
     pending_crcs_.push_back(crc32_bytes(data, kPageSize));
-    flush_buf_.insert(flush_buf_.end(), data, data + kPageSize);
 
     if (pending_ids_.size() >= kBlocksPerFlush) {
         return flush_pending(err_out);
@@ -322,7 +324,6 @@ bool MFlashKVStore::flush_pending(std::string& err_out) {
 
     const uint64_t write_offset = next_lba_block_ * kPageSize;
     const uint32_t write_bytes  = n_blocks * kPageSize;
-    std::memcpy(aligned_flush_buf_, flush_buf_.data(), write_bytes);
 
     LARGE_INTEGER li{};
     li.QuadPart = static_cast<LONGLONG>(write_offset);
@@ -358,7 +359,6 @@ bool MFlashKVStore::flush_pending(std::string& err_out) {
     next_lba_block_ += n_blocks;
     admission_.record_physical_write(write_bytes);
 
-    flush_buf_.clear();
     pending_ids_.clear();
     pending_crcs_.clear();
     return true;

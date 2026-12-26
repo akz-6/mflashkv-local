@@ -4,9 +4,8 @@
 
 #include <algorithm>
 #include <cmath>
-#include <numeric>
 #include <random>
-#include <unordered_set>
+#include <utility>
 
 namespace mflash {
 
@@ -150,17 +149,18 @@ void TwoLayerLookaheadScheduler::score_top_k(uint32_t layer_id,
     if (layer_id >= num_layers_ || num_kv_blocks_ == 0 || k == 0) return;
 
     const auto& table = layer_summaries_[layer_id];
-    std::vector<float> scores(num_kv_blocks_);
-    std::vector<uint64_t> ids(num_kv_blocks_);
+    std::vector<std::pair<float, uint32_t>> scored(num_kv_blocks_);
     for (uint32_t b = 0; b < num_kv_blocks_; ++b) {
-        scores[b] = dot_avx2(table.data() + static_cast<size_t>(b) * kSummaryDim, query_64, kSummaryDim);
-        ids[b] = b;
+        scored[b] = { dot_avx2(table.data() + static_cast<size_t>(b) * kSummaryDim, query_64, kSummaryDim), b };
     }
 
     uint32_t take = std::min(k, num_kv_blocks_);
-    std::partial_sort(ids.begin(), ids.begin() + take, ids.end(),
-                      [&](uint64_t a, uint64_t b) { return scores[a] > scores[b]; });
-    out_ids.assign(ids.begin(), ids.begin() + take);
+    std::partial_sort(scored.begin(), scored.begin() + take, scored.end(),
+                      [](const auto& a, const auto& b) { return a.first > b.first; });
+    out_ids.reserve(take);
+    for (uint32_t i = 0; i < take; ++i) {
+        out_ids.push_back(scored[i].second);
+    }
 }
 
 LookaheadPlan TwoLayerLookaheadScheduler::predict_for_layer(uint32_t current_layer,
@@ -194,9 +194,10 @@ CorrectiveResult TwoLayerLookaheadScheduler::reconcile_exact(uint32_t layer_id,
     std::vector<uint64_t> exact_top_k;
     score_top_k(layer_id, q_exact_64, top_k_, exact_top_k);
 
-    std::unordered_set<uint64_t> pre_set(prefetched_blocks.begin(), prefetched_blocks.end());
+    std::vector<uint64_t> sorted_pre(prefetched_blocks.begin(), prefetched_blocks.end());
+    std::sort(sorted_pre.begin(), sorted_pre.end());
     for (uint64_t bid : exact_top_k) {
-        if (pre_set.count(bid)) {
+        if (std::binary_search(sorted_pre.begin(), sorted_pre.end(), bid)) {
             ++res.exact_hits;
         } else {
             res.missing_blocks.push_back(bid);
